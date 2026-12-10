@@ -8,7 +8,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04]
+        include:
+          - {os: ubuntu-latest, tag: latest, cflags: ""}
+          - {os: ubuntu-24.04, tag: u2404, cflags: ""}
+          - {os: ubuntu-latest, tag: latest-march-x86-64, cflags: "-march=x86-64"}
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out
@@ -67,7 +70,7 @@ jobs:
             kernel/kpimg.elf-linux
             kernel/kpimg.elf-android
             kernel/kpimg-x86.elf
-          name: kpimg.elf-${{ matrix.os }}
+          name: kpimg.elf-${{ matrix.tag }}
 
 
       - name: Zip-lib
@@ -101,6 +104,8 @@ jobs:
           mv kptools kptools-android
       
       - name: Build kptools
+        env:
+          CFLAGS: ${{ matrix.cflags }}
         run: |
           export ANDROID=1
           cd tools
@@ -158,7 +163,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: kptools-linux-${{ matrix.os }}
+          name: kptools-linux-${{ matrix.tag }}
           path: tools/build/kptools-linux
 
   test:
@@ -177,6 +182,7 @@ jobs:
           gh release download 0.14.0 --repo bmax121/KernelPatch --pattern kptools-linux --dir built/release-0.14.0
       - name: Run each kptools-linux natively and on an emulated Sandy Bridge CPU
         run: |
+          set +e
           sudo apt-get update -q && sudo apt-get install -y -q qemu-user
           for f in built/*/kptools-linux; do
             chmod +x "$f"
