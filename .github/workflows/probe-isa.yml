@@ -1,0 +1,188 @@
+name: probe-isa
+on:
+  push:
+    branches: [probe-isa]
+  workflow_dispatch:
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          submodules: "recursive"
+          fetch-depth: 0
+      - name: Generate version
+        id: parse_version
+        run: |
+          MAJOR=$(grep '#define MAJOR' version | awk '{print $3}')
+          MINOR=$(grep '#define MINOR' version | awk '{print $3}')
+          PATCH=$(grep '#define PATCH' version | awk '{print $3}')
+          VERSION="$MAJOR.$MINOR.$PATCH"
+          echo "Generated Version: $VERSION"
+          echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
+      - name: Install Compiler
+        run: |
+          curl -o arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz https://armkeil.blob.core.windows.net/developer/Files/downloads/gnu/12.2.rel1/binrel/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz
+          tar -Jxf arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz
+      - name: Build kpimg
+        run: |
+          export TARGET_COMPILE=`pwd`/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf/bin/aarch64-none-elf-
+          cd kernel
+
+          export ANDROID=1
+          make hdr kpimg
+          mv kpimg kpimg-android
+          mv kpimg.elf kpimg.elf-android
+          make clean
+
+          unset ANDROID
+          make
+          mv kpimg kpimg-linux
+          mv kpimg.elf kpimg.elf-linux
+
+          cd ..
+          cd kpms
+
+          cd demo-hello
+          make
+          mv hello.kpm demo-hello.kpm
+
+          cd ../demo-inlinehook
+          make
+          mv inlinehook.kpm demo-inlinehook.kpm
+
+          cd ../demo-syscallhook
+          make
+          mv syscallhook.kpm demo-syscallhook.kpm
+
+      - name: Upload elf
+        uses: actions/upload-artifact@v4
+        with:
+          path: |
+            kernel/kpimg.elf-linux
+            kernel/kpimg.elf-android
+            kernel/kpimg-x86.elf
+          name: kpimg.elf-${{ matrix.os }}
+
+
+      - name: Zip-lib
+        run: |
+          export TARGET_COMPILE=placeholder
+          cd kernel
+          make hdr
+          cd ..
+          zip -r kpuser.zip user
+
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26b
+          add-to-path: true
+
+      - name: Build kptools-android
+        run: |
+          cd tools
+          mkdir -p build/android && cd build/android
+          echo ${{ steps.setup-ndk.outputs.ndk-path }}
+          cmake \
+            -DCMAKE_TOOLCHAIN_FILE=${{ steps.setup-ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DANDROID_PLATFORM=android-33 \
+            -DANDROID_ABI=arm64-v8a ../..
+          cmake --build .
+          ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip kptools
+          mv kptools kptools-android
+      
+      - name: Build kptools
+        run: |
+          export ANDROID=1
+          cd tools
+          mkdir -p build && cd build
+          cmake ..
+          make
+          mv kptools kptools-linux
+
+      - name: Setup Zig for macOS cross-compile
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Build kptools-mac (cross-compile on Linux)
+        run: |
+          set -euo pipefail
+          WORK=$(mktemp -d)
+          curl -fsSL https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz -o "$WORK/zlib.tar.gz"
+          tar -xzf "$WORK/zlib.tar.gz" -C "$WORK"
+
+          build_mac() {
+            local ARCH="$1"
+            local OUT_NAME="$2"
+            local ZDIR="$WORK/zlib_${ARCH}"
+            cp -a "$WORK/zlib-1.3.1" "$ZDIR"
+            (
+              cd "$ZDIR"
+              CC="zig cc -target ${ARCH}-macos -O2" ./configure --static
+              make -j"$(nproc)" AR="zig ar" ARFLAGS="rc" RANLIB="zig ranlib" libz.a
+            )
+            make -C tools clean
+            make -C tools -j"$(nproc)" \
+              CC="zig cc -target ${ARCH}-macos -O2 -I$ZDIR" \
+              LDFLAGS="$ZDIR/libz.a" \
+              kptools
+            mv tools/kptools "tools/build/${OUT_NAME}"
+            file "tools/build/${OUT_NAME}"
+          }
+
+          build_mac aarch64 kptools-mac
+          build_mac x86_64 kptools-mac-x86_64
+          make -C tools clean
+          rm -rf "$WORK"
+
+
+      - name: Probe kptools-linux
+        run: |
+          f=tools/build/kptools-linux
+          . /etc/os-release; echo "runner: $PRETTY_NAME"; gcc --version | head -1
+          file $f
+          readelf -n $f | grep -A1 'ISA needed' || echo "no ISA note"
+          readelf -p .comment $f | grep -i gcc | sort -u
+          echo "max GLIBC: $(objdump -T $f | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)"
+          ls -l tools/build/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kptools-linux-${{ matrix.os }}
+          path: tools/build/kptools-linux
+
+  test:
+    needs: build
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: built
+      - name: Get the 0.14.0 release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p built/release-0.14.0
+          gh release download 0.14.0 --repo bmax121/KernelPatch --pattern kptools-linux --dir built/release-0.14.0
+      - name: Run each kptools-linux natively and on an emulated Sandy Bridge CPU
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q qemu-user
+          for f in built/*/kptools-linux; do
+            chmod +x "$f"
+            echo "== $f"
+            readelf -n "$f" | grep -A1 'ISA needed' || echo "no ISA note"
+            echo "max GLIBC: $(objdump -T "$f" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)"
+            "$f" -h > out.txt 2>&1; echo "native rc=$?: $(head -c 160 out.txt | tr '\n' ' ')"
+            qemu-x86_64 -cpu SandyBridge "$f" -h > out.txt 2>&1; echo "SandyBridge rc=$?: $(head -c 160 out.txt | tr '\n' ' ')"
+          done
